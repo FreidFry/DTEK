@@ -1,9 +1,12 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { DEFAULT_REGION, regionByKey, shutdownsPatterns, type Region } from './regions'
 
 type Address = {
   id: string
   label: string
+  // Regional DTEK site key; missing on addresses saved before 1.2 (Dnipro).
+  region?: string
   city: string
   street: string
   house: string
@@ -78,11 +81,7 @@ const DEFAULTS: Settings = {
   autoFill: true,
   scheduleEnabled: false,
 }
-const DTEK_ORIGIN = 'https://www.dtek-dnem.com.ua'
-const DTEK_TAB_PATTERNS = [
-  'https://www.dtek-dnem.com.ua/ua/shutdowns*',
-  'https://dtek-dnem.com.ua/ua/shutdowns*',
-]
+const regionOf = (address: Address | undefined) => regionByKey(address?.region)
 const MIN_REQUEST_INTERVAL = 15 * 60 * 1000
 const settings = ref<Settings>({ ...DEFAULTS })
 const busy = ref(false)
@@ -133,16 +132,22 @@ async function loadSettings() {
 }
 
 async function save(patch: Partial<Settings>) {
-  await apiCall<void>((done) => chrome.storage.local.set(patch, done))
-  settings.value = { ...settings.value, ...patch }
+  // Values read from settings.value are Vue reactive proxies. Firefox's
+  // storage.local.set structured-clones its argument and rejects proxies
+  // (DataCloneError), so store a plain copy.
+  const plain = JSON.parse(JSON.stringify(patch)) as Partial<Settings>
+  await apiCall<void>((done) => chrome.storage.local.set(plain, done))
+  settings.value = { ...settings.value, ...plain }
 }
 
-async function currentTab() {
+// region: only a tab of that regional site; otherwise any DTEK outage page.
+async function currentTab(region?: Region) {
+  const patterns = shutdownsPatterns(region)
   const activeTabs = await apiCall<chrome.tabs.Tab[]>((done) =>
     chrome.tabs.query({ active: true, currentWindow: true }, done),
   )
   const activeDtekTab = activeTabs.find((tab) =>
-    DTEK_TAB_PATTERNS.some((pattern) => {
+    patterns.some((pattern) => {
       const prefix = pattern.replace('*', '')
       return tab.url?.startsWith(prefix)
     }),
@@ -152,13 +157,13 @@ async function currentTab() {
   // If Firefox reports the popup itself as active, fall back to the most
   // recently used DTEK tab.
   const dtekTabs = await apiCall<chrome.tabs.Tab[]>((done) =>
-    chrome.tabs.query({ url: DTEK_TAB_PATTERNS }, done),
+    chrome.tabs.query({ url: patterns }, done),
   )
   return dtekTabs.sort((left, right) => (right.lastAccessed ?? 0) - (left.lastAccessed ?? 0))[0]
 }
 
-async function sendToPage(payload: object) {
-  const tab = await currentTab()
+async function sendToPage(payload: object, region?: Region) {
+  const tab = await currentTab(region)
   if (!tab?.id) throw new Error('Откройте страницу отключений DTEK')
   return apiCall((done) => chrome.tabs.sendMessage(tab.id!, payload, done))
 }
@@ -188,7 +193,8 @@ async function openDtek(refreshSchedule = true) {
   }
   // Reuse an already open DTEK page: reload it so the content script picks up
   // the refresh request, instead of opening a second tab.
-  const tab = await currentTab().catch(() => undefined)
+  const region = activeAddress.value ? regionOf(activeAddress.value) : undefined
+  const tab = await currentTab(region).catch(() => undefined)
   if (tab?.id != null) {
     await apiCall<void>((done) => chrome.tabs.reload(tab.id!, {}, () => done()))
     await apiCall<chrome.tabs.Tab | undefined>((done) =>
@@ -201,7 +207,7 @@ async function openDtek(refreshSchedule = true) {
     }
   } else {
     await apiCall<chrome.tabs.Tab>((done) =>
-      chrome.tabs.create({ url: `${DTEK_ORIGIN}/ua/shutdowns` }, done),
+      chrome.tabs.create({ url: `${(region ?? DEFAULT_REGION).origin}/ua/shutdowns` }, done),
     )
   }
   window.close()
@@ -400,8 +406,8 @@ async function removeScheduleEntry(addressId: string) {
   await apiCall<void>((done) => chrome.storage.local.set({ scheduleCache }, done))
 }
 
-async function fetchPageDirect() {
-  const pageResponse = await fetch(`${DTEK_ORIGIN}/ua/shutdowns`, {
+async function fetchPageDirect(region: Region) {
+  const pageResponse = await fetch(`${region.origin}/ua/shutdowns`, {
     credentials: 'include',
     cache: 'no-store',
   })
@@ -416,17 +422,17 @@ async function fetchPageDirect() {
 }
 
 async function fetchAddressDirect(address: Address, csrfParam: string, csrfToken: string) {
+  const region = regionOf(address)
+  const fieldNames = { city: 'city', street: 'street', house: 'house_num' }
   const body = new URLSearchParams()
   body.set('method', 'getHomeNum')
-  body.set('data[0][name]', 'city')
-  body.set('data[0][value]', address.city)
-  body.set('data[1][name]', 'street')
-  body.set('data[1][value]', address.street)
-  body.set('data[2][name]', 'house_num')
-  body.set('data[2][value]', address.house)
+  region.fields.forEach((kind, index) => {
+    body.set(`data[${index}][name]`, fieldNames[kind])
+    body.set(`data[${index}][value]`, address[kind])
+  })
   body.set(csrfParam, csrfToken)
 
-  const ajaxResponse = await fetch(`${DTEK_ORIGIN}/ua/ajax`, {
+  const ajaxResponse = await fetch(`${region.origin}/ua/ajax`, {
     method: 'POST',
     credentials: 'include',
     headers: { 'X-Requested-With': 'XMLHttpRequest' },
@@ -464,7 +470,7 @@ async function loadSchedule(address = activeAddress.value, force = false) {
 
   scheduleLoading.value = true
   try {
-    const page = await fetchPageDirect()
+    const page = await fetchPageDirect(regionOf(address))
     const preset = parsePageData<RawPreset>(page.html, 'preset')
     const fact = parsePageData<RawFact>(page.html, 'fact')
     // The house status (current outage, its reason and period) can change
@@ -521,7 +527,7 @@ async function fill(id = settings.value.activeAddressId) {
   message.value = 'Подставляю адрес…'
   try {
     await save({ activeAddressId: id, pendingCapture: null })
-    await sendToPage({ type: 'DTEK_FILL_ADDRESS', addressId: id })
+    await sendToPage({ type: 'DTEK_FILL_ADDRESS', addressId: id }, regionOf(selectedAddress))
     message.value = 'Готово'
   } catch (error) {
     message.value = error instanceof Error ? error.message : 'Не удалось связаться со страницей'
@@ -546,7 +552,12 @@ async function removeAddress(id: string) {
   const addresses = settings.value.addresses.filter((item) => item.id !== id)
   const activeAddressId =
     settings.value.activeAddressId === id ? (addresses[0]?.id ?? null) : settings.value.activeAddressId
-  await save({ addresses, activeAddressId })
+  try {
+    await save({ addresses, activeAddressId })
+  } catch {
+    message.value = 'Не удалось удалить адрес'
+    return
+  }
   await removeScheduleEntry(id).catch(() => {})
   const nextAddress = addresses.find((item) => item.id === activeAddressId)
   if (nextAddress && settings.value.scheduleEnabled) void loadSchedule(nextAddress)
@@ -653,7 +664,7 @@ onBeforeUnmount(() => {
           <i class="selection-dot" aria-hidden="true"></i>
           <div class="address-copy">
             <strong>{{ isValidAddress(address) ? address.label : 'Адрес нужно перезаписать' }}</strong>
-            <span>{{ address.city }}</span>
+            <span>{{ address.city }} · {{ regionOf(address).name }}</span>
           </div>
           <div class="card-actions">
             <button title="Перезаписать адрес" @click.stop="beginCapture(address.id)">↻</button>
@@ -664,7 +675,7 @@ onBeforeUnmount(() => {
 
       <div v-else class="empty-addresses">
         <span aria-hidden="true">⌖</span>
-        <p>Выберите город, улицу и дом на странице DTEK — первый адрес сохранится автоматически.</p>
+        <p>Откройте страницу отключений DTEK своего региона и выберите адрес — первый адрес сохранится автоматически.</p>
       </div>
     </section>
 
@@ -675,7 +686,7 @@ onBeforeUnmount(() => {
           <h2>
             {{ isValidAddress(activeAddress) ? `${activeAddress.street}, ${activeAddress.house}` : 'Неполный адрес' }}
           </h2>
-          <p>{{ activeAddress.city }}</p>
+          <p>{{ activeAddress.city }} · {{ regionOf(activeAddress).name }}</p>
         </div>
         <div class="schedule-actions">
           <strong v-if="scheduleGroups.length">{{ scheduleGroups.map((group) => group.name).join(', ') }}</strong>

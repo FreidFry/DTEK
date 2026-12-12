@@ -9,7 +9,24 @@
     scheduleRefreshRequestedAt: null,
     pendingCapture: null,
   }
-  const FIELD_ORDER = ['city', 'street', 'house']
+  // Regional DTEK sites share one engine. Keep in sync with src/regions.ts.
+  const REGIONS = {
+    dnem: { fields: ['city', 'street', 'house'] },
+    kem: { fields: ['street', 'house'], city: 'м. Київ' },
+    krem: { fields: ['city', 'street', 'house'] },
+    oem: { fields: ['city', 'street', 'house'] },
+    dem: { fields: ['city', 'street', 'house'] },
+  }
+  const DEFAULT_REGION = 'dnem'
+  const REGION = (() => {
+    const match = /(?:^|\.)dtek-([a-z]+)\.com\.ua$/.exec(location.hostname)
+    return match && REGIONS[match[1]] ? match[1] : DEFAULT_REGION
+  })()
+  // Form fields of this site, in the order they are filled.
+  const FIELD_ORDER = REGIONS[REGION].fields
+  // Every saved address has all three parts (Kyiv stores a fixed city).
+  const ADDRESS_PARTS = ['city', 'street', 'house']
+  const FIELD_NAMES = { city: 'city', street: 'street', house: 'house_num' }
   const CAPTURE_TTL = 5 * 60 * 1000
   const PAGE_SOURCE = 'dtek-address-extension'
   const LABELS = { city: 'город', street: 'улицу', house: 'дом' }
@@ -69,8 +86,12 @@
   }
 
   function validSavedAddress(address) {
-    return FIELD_ORDER.every((kind) => validAddressPart(address?.[kind]))
+    return ADDRESS_PARTS.every((kind) => validAddressPart(address?.[kind]))
   }
+
+  // Addresses saved before multi-region support belong to DTEK Dnipro.
+  const addressRegion = (address) => (REGIONS[address?.region] ? address.region : DEFAULT_REGION)
+  const isLocalAddress = (address) => addressRegion(address) === REGION
 
   function parseScheduleData(text, property) {
     const marker = new RegExp(`DisconSchedule\\.${property}\\s*=\\s*`)
@@ -166,13 +187,14 @@
   async function handleSiteAnswer(fields, answer, schedule, source) {
     if (!answer?.result || !answer.data) return []
     const settings = await storageGet(DEFAULTS)
-    const city = normalize(fields.city)
+    const city = FIELD_ORDER.includes('city') ? normalize(fields.city) : null
     const street = normalize(fields.street)
     const pageSchedule = schedule?.preset || schedule?.fact ? schedule : readPageSchedule()
     const entries = []
     for (const address of settings.addresses) {
-      if (!validSavedAddress(address) || refreshedThisLoad.has(address.id)) continue
-      if (normalize(address.city) !== city || normalize(address.street) !== street) continue
+      if (!validSavedAddress(address) || !isLocalAddress(address) || refreshedThisLoad.has(address.id)) continue
+      if (city !== null && normalize(address.city) !== city) continue
+      if (normalize(address.street) !== street) continue
       const record = findHouseRecord(answer.data, address.house)
       if (!record) continue
       entries.push(buildCacheEntry(address, record, answer, pageSchedule, source))
@@ -201,12 +223,10 @@
 
     const body = new URLSearchParams()
     body.set('method', 'getHomeNum')
-    body.set('data[0][name]', 'city')
-    body.set('data[0][value]', address.city)
-    body.set('data[1][name]', 'street')
-    body.set('data[1][value]', address.street)
-    body.set('data[2][name]', 'house_num')
-    body.set('data[2][value]', address.house)
+    FIELD_ORDER.forEach((kind, index) => {
+      body.set(`data[${index}][name]`, FIELD_NAMES[kind])
+      body.set(`data[${index}][value]`, address[kind])
+    })
     body.set(csrfParam, csrfToken)
 
     const response = await fetch('/ua/ajax', {
@@ -235,6 +255,8 @@
       await storageSet({ scheduleRefreshRequestedAt: null })
       return
     }
+    // The refresh is meant for the site of another region.
+    if (!isLocalAddress(activeAddress)) return
     showToast('Обновляю сохранённый график…', 'progress', 0)
     try {
       // Requested explicitly from the popup: ask DTEK right away. A later
@@ -282,16 +304,14 @@
         Object.values(FIELD_PATTERNS).some((pattern) => pattern.test(context))
       )
     })
-    return formLike.length >= 3 ? formLike : inputs
+    return formLike.length >= FIELD_ORDER.length ? formLike : inputs
   }
 
   function findFields() {
     const inputs = candidateInputs()
-    const fields = {
-      city: document.querySelector('#discon_form #city'),
-      street: document.querySelector('#discon_form #street'),
-      house: document.querySelector('#discon_form #house_num'),
-    }
+    const fields = Object.fromEntries(
+      FIELD_ORDER.map((kind) => [kind, document.querySelector(`#discon_form #${FIELD_NAMES[kind]}`)]),
+    )
     for (const kind of FIELD_ORDER) {
       if (fields[kind] instanceof HTMLInputElement && isVisible(fields[kind])) continue
       fields[kind] = inputs.find(
@@ -306,7 +326,7 @@
         .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top)
       for (const kind of missing) fields[kind] = unused.shift()
     }
-    return fields.city && fields.street && fields.house ? fields : null
+    return FIELD_ORDER.every((kind) => fields[kind]) ? fields : null
   }
 
   async function waitForFields(timeout = 20000) {
@@ -433,7 +453,7 @@
       await waitForFields()
       for (let index = 0; index < FIELD_ORDER.length; index += 1) {
         const kind = FIELD_ORDER[index]
-        showToast(`Выбираю ${LABELS[kind]} (${index + 1}/3)…`, 'progress')
+        showToast(`Выбираю ${LABELS[kind]} (${index + 1}/${FIELD_ORDER.length})…`, 'progress')
         const field = await waitForActiveField(kind)
         await typeValue(field, address[kind])
         await waitAndChoose(field, address[kind], kind)
@@ -521,7 +541,7 @@
     const fields = findFields()
     const kind = kindForInput(input, fields)
     if (!kind) return
-    if (kind === 'city') {
+    if (kind === FIELD_ORDER[0]) {
       captured = {}
       captureStep = 0
     }
@@ -533,7 +553,7 @@
     captured[kind] = value
     captureStep += 1
 
-    if (captureStep < 3) {
+    if (captureStep < FIELD_ORDER.length) {
       const settings = await storageGet(DEFAULTS)
       if (settings.pendingCapture || settings.addresses.length === 0) {
         showToast(`Записано. Теперь выберите ${LABELS[FIELD_ORDER[captureStep]]}.`, 'progress', 0)
@@ -549,7 +569,8 @@
         return [fieldKind, validAddressPart(liveValue) ? liveValue : captured[fieldKind]]
       }),
     )
-    const missingKind = FIELD_ORDER.find((fieldKind) => !validAddressPart(completeAddress[fieldKind]))
+    if (!FIELD_ORDER.includes('city')) completeAddress.city = REGIONS[REGION].city
+    const missingKind = ADDRESS_PARTS.find((fieldKind) => !validAddressPart(completeAddress[fieldKind]))
     if (missingKind) {
       showToast(`Не удалось прочитать ${LABELS[missingKind]}. Выберите значение ещё раз.`, 'error', 7000)
       await storageSet({ pendingCapture: null })
@@ -567,7 +588,7 @@
     const settings = await storageGet(DEFAULTS)
     const shouldAutoSaveFirst = settings.addresses.length === 0
     if (!settings.pendingCapture && !shouldAutoSaveFirst) return
-    const missingKind = FIELD_ORDER.find((kind) => !validAddressPart(captured[kind]))
+    const missingKind = ADDRESS_PARTS.find((kind) => !validAddressPart(captured[kind]))
     if (missingKind) {
       showToast(`Адрес не сохранён: не выбран ${LABELS[missingKind]}.`, 'error', 7000)
       return
@@ -577,6 +598,7 @@
     const address = {
       id: targetId || `address-${now}-${Math.random().toString(36).slice(2, 7)}`,
       label: `${captured.street}, ${captured.house}`,
+      region: REGION,
       city: captured.city,
       street: captured.street,
       house: captured.house,
@@ -637,14 +659,16 @@
     if (message?.type === 'DTEK_BEGIN_CAPTURE') {
       captured = {}
       captureStep = 0
-      showToast('Режим записи: выберите город на странице.', 'progress', 0)
+      showToast(`Режим записи: выберите ${LABELS[FIELD_ORDER[0]]} на странице.`, 'progress', 0)
       sendResponse({ ok: true })
       return
     }
     if (message?.type === 'DTEK_FILL_ADDRESS') {
       storageGet(DEFAULTS).then((settings) => {
         const address = settings.addresses.find((item) => item.id === message.addressId)
-        if (address) fillAddress(address)
+        if (address && !isLocalAddress(address)) {
+          showToast('Этот адрес сохранён на сайте DTEK другого региона', 'error', 7000)
+        } else if (address) fillAddress(address)
       })
       sendResponse({ ok: true })
     }
@@ -660,10 +684,10 @@
       // Firefox preserves extension storage across an update. A capture flag
       // left by the previous extension context must not suppress autofill of
       // an already complete address after the content script is reloaded.
-      if (settings.autoFill && validSavedAddress(activeAddress)) {
+      if (settings.autoFill && validSavedAddress(activeAddress) && isLocalAddress(activeAddress)) {
         await storageSet({ pendingCapture: null })
       } else if (startedAt && Date.now() - startedAt < CAPTURE_TTL) {
-        showToast('Режим записи: выберите город на странице.', 'progress', 0)
+        showToast(`Режим записи: выберите ${LABELS[FIELD_ORDER[0]]} на странице.`, 'progress', 0)
         return
       } else {
         // An interrupted recording flow must not disable autofill forever.
@@ -671,7 +695,12 @@
       }
     }
     if (!settings.autoFill || !settings.activeAddressId) return
-    if (validSavedAddress(activeAddress)) fillAddress(activeAddress)
+    // The active address may belong to another region: use the first address
+    // saved on this site instead.
+    const pageAddress = isLocalAddress(activeAddress)
+      ? activeAddress
+      : settings.addresses.find((item) => isLocalAddress(item) && validSavedAddress(item))
+    if (validSavedAddress(pageAddress)) fillAddress(pageAddress)
   }
 
   // Banner handling and address filling intentionally run as two independent

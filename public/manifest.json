@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "DTEK Адрес",
-  "version": "1.1.0",
-  "description": "Автоматически выбирает сохранённый адрес на странице графика отключений DTEK.",
+  "version": "1.2.0",
+  "description": "Автоматически выбирает сохранённый адрес на странице графика отключений DTEK (Днепр, Киев, Киевская, Одесская и Донецкая области) и показывает график.",
   "icons": {
     "16": "icons/Electric Bolt Power Icon.png",
     "48": "icons/Electric Bolt Power Icon.png",
@@ -14,7 +14,15 @@
   ],
   "host_permissions": [
     "https://www.dtek-dnem.com.ua/*",
-    "https://dtek-dnem.com.ua/*"
+    "https://dtek-dnem.com.ua/*",
+    "https://www.dtek-kem.com.ua/*",
+    "https://dtek-kem.com.ua/*",
+    "https://www.dtek-krem.com.ua/*",
+    "https://dtek-krem.com.ua/*",
+    "https://www.dtek-oem.com.ua/*",
+    "https://dtek-oem.com.ua/*",
+    "https://www.dtek-dem.com.ua/*",
+    "https://dtek-dem.com.ua/*"
   ],
   "action": {
     "default_title": "DTEK Адрес",
@@ -29,7 +37,15 @@
     {
       "matches": [
         "https://www.dtek-dnem.com.ua/ua/shutdowns*",
-        "https://dtek-dnem.com.ua/ua/shutdowns*"
+        "https://dtek-dnem.com.ua/ua/shutdowns*",
+        "https://www.dtek-kem.com.ua/ua/shutdowns*",
+        "https://dtek-kem.com.ua/ua/shutdowns*",
+        "https://www.dtek-krem.com.ua/ua/shutdowns*",
+        "https://dtek-krem.com.ua/ua/shutdowns*",
+        "https://www.dtek-oem.com.ua/ua/shutdowns*",
+        "https://dtek-oem.com.ua/ua/shutdowns*",
+        "https://www.dtek-dem.com.ua/ua/shutdowns*",
+        "https://dtek-dem.com.ua/ua/shutdowns*"
       ],
       "js": [
         "content.js"
@@ -39,7 +55,15 @@
     {
       "matches": [
         "https://www.dtek-dnem.com.ua/ua/shutdowns*",
-        "https://dtek-dnem.com.ua/ua/shutdowns*"
+        "https://dtek-dnem.com.ua/ua/shutdowns*",
+        "https://www.dtek-kem.com.ua/ua/shutdowns*",
+        "https://dtek-kem.com.ua/ua/shutdowns*",
+        "https://www.dtek-krem.com.ua/ua/shutdowns*",
+        "https://dtek-krem.com.ua/ua/shutdowns*",
+        "https://www.dtek-oem.com.ua/ua/shutdowns*",
+        "https://dtek-oem.com.ua/ua/shutdowns*",
+        "https://www.dtek-dem.com.ua/ua/shutdowns*",
+        "https://dtek-dem.com.ua/ua/shutdowns*"
       ],
       "js": [
         "interceptor.js"
