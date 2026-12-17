@@ -89,6 +89,34 @@ const message = ref('')
 const schedule = ref<ScheduleEntry | null>(null)
 const scheduleLoading = ref(false)
 const scheduleError = ref('')
+// Firefox treats MV3 host_permissions as optional: on Android the user may never
+// have seen an install prompt for them, and without them the popup's own DTEK
+// requests fail with a CORS error.
+const hostOrigins = chrome.runtime.getManifest().host_permissions ?? []
+const hostAccess = ref(true)
+
+async function checkHostAccess() {
+  if (!chrome.permissions?.contains || !hostOrigins.length) return
+  hostAccess.value = await apiCall<boolean>((done) =>
+    chrome.permissions.contains({ origins: hostOrigins }, done),
+  ).catch(() => true)
+}
+
+async function requestHostAccess() {
+  try {
+    const granted = await apiCall<boolean>((done) =>
+      chrome.permissions.request({ origins: hostOrigins }, done),
+    )
+    hostAccess.value = granted
+    if (granted && activeAddress.value && settings.value.scheduleEnabled) {
+      void loadSchedule(activeAddress.value, true)
+    } else if (!granted) {
+      message.value = 'Без доступа к сайтам DTEK график можно обновить только со страницы DTEK'
+    }
+  } catch {
+    message.value = 'Не удалось запросить доступ к сайтам DTEK'
+  }
+}
 const now = ref(Date.now())
 // Result of the last successful check made by this popup.
 const lastCheck = ref<'changed' | 'same' | null>(null)
@@ -200,7 +228,8 @@ async function openDtek(refreshSchedule = true) {
     await apiCall<chrome.tabs.Tab | undefined>((done) =>
       chrome.tabs.update(tab.id!, { active: true }, done),
     )
-    if (tab.windowId != null) {
+    // chrome.windows does not exist on Firefox for Android.
+    if (tab.windowId != null && chrome.windows?.update) {
       await apiCall<chrome.windows.Window>((done) =>
         chrome.windows.update(tab.windowId, { focused: true }, done),
       ).catch(() => {})
@@ -511,6 +540,10 @@ function slotTitle(status: string) {
   return labels[status] || labels.unknown
 }
 
+function hourStart(index: number) {
+  return String(index).padStart(2, '0')
+}
+
 function hourLabel(index: number) {
   const hour = (value: number) => String(value).padStart(2, '0')
   return `${hour(index)}–${hour(index + 1)}`
@@ -604,6 +637,7 @@ function tick() {
 onMounted(async () => {
   chrome.storage.onChanged.addListener(onStorageChanged)
   clockTimer = window.setInterval(tick, 30 * 1000)
+  void checkHostAccess()
   try {
     await loadSettings()
     if (activeAddress.value && settings.value.scheduleEnabled) void loadSchedule(activeAddress.value)
@@ -641,6 +675,11 @@ onBeforeUnmount(() => {
         <i aria-hidden="true"></i>
       </label>
     </header>
+
+    <div v-if="!hostAccess" class="access-alert" role="alert">
+      <span>Нет доступа к сайтам DTEK: график не обновится без открытой страницы DTEK.</span>
+      <button @click="requestHostAccess">Разрешить</button>
+    </div>
 
     <section class="address-panel">
       <div class="section-heading">
@@ -725,7 +764,7 @@ onBeforeUnmount(() => {
           <div class="dtek-schedule-table">
             <div class="schedule-table-head">
               <strong>Сегодня</strong>
-              <span v-for="index in 24" :key="index">{{ hourLabel(index - 1) }}</span>
+              <span v-for="index in 24" :key="index">{{ hourStart(index - 1) }}<small>–{{ hourStart(index) }}</small></span>
             </div>
             <div class="schedule-table-row">
               <span></span>
@@ -742,7 +781,7 @@ onBeforeUnmount(() => {
           <div class="dtek-schedule-table tomorrow-table">
             <div class="schedule-table-head">
               <strong>Завтра</strong>
-              <span v-for="index in 24" :key="index">{{ hourLabel(index - 1) }}</span>
+              <span v-for="index in 24" :key="index">{{ hourStart(index - 1) }}<small>–{{ hourStart(index) }}</small></span>
             </div>
             <div class="schedule-table-row">
               <span></span>
@@ -1381,6 +1420,141 @@ footer {
   text-align: center;
   font-size: 9px;
 }
+
+.access-alert {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 8px;
+  padding: 7px 9px;
+  border-left: 3px solid #f6c928;
+  border-radius: 8px;
+  background: #fff8df;
+  color: #6d5f2d;
+  font-size: 10px;
+}
+
+.access-alert span { flex: 1; }
+.access-alert button {
+  flex: 0 0 auto;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 7px;
+  background: #078ccd;
+  color: #fff;
+  font-size: 10px;
+  font-weight: 750;
+}
+
+.schedule-table-head small { font: inherit; }
+
+/* Phone layout: the popup opens as a full-screen page (Firefox for Android),
+   so drop the fixed 800×600 panel, let the page scroll, stack the blocks,
+   enlarge text and touch targets, and split the 24-hour table into two rows
+   of 12 hours. */
+html.is-mobile,
+html.is-mobile body,
+html.is-mobile .app-shell {
+  width: 100%;
+  min-width: 0;
+  max-width: none;
+  height: auto;
+  min-height: 100%;
+  max-height: none;
+  overflow: visible;
+}
+
+html.is-mobile #app { height: auto; overflow: visible; }
+html.is-mobile body { font-size: 14px; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+html.is-mobile .app-shell { padding: 12px 10px calc(16px + env(safe-area-inset-bottom)); }
+
+html.is-mobile .app-header { flex-wrap: wrap; row-gap: 10px; margin-bottom: 10px; }
+html.is-mobile .brand-copy { flex: 1; }
+html.is-mobile .brand-copy h1 { font-size: 20px; }
+html.is-mobile .brand-copy p { font-size: 13px; }
+html.is-mobile .autofill-switch { width: 100%; justify-content: space-between; margin-left: 0; padding: 10px 12px; border: 1px solid #d8e0e4; border-radius: 12px; background: #fff; }
+html.is-mobile .autofill-switch > span { text-align: left; }
+html.is-mobile .autofill-switch strong { font-size: 14px; }
+html.is-mobile .autofill-switch small { font-size: 12px; }
+
+html.is-mobile .access-alert { flex-wrap: wrap; font-size: 13px; }
+html.is-mobile .access-alert button { min-height: 40px; padding: 0 16px; font-size: 14px; }
+
+html.is-mobile .address-panel { padding: 12px; }
+html.is-mobile .section-heading h2 { font-size: 15px; }
+html.is-mobile .section-heading > div > span { font-size: 12px; }
+html.is-mobile .add-address { min-height: 40px; padding: 0 12px; font-size: 14px; }
+html.is-mobile .address-strip { flex-direction: column; overflow: visible; }
+html.is-mobile .address-card { width: 100%; min-width: 0; min-height: 56px; padding: 8px 10px; }
+html.is-mobile .address-copy strong { font-size: 15px; }
+html.is-mobile .address-copy span { font-size: 12px; }
+html.is-mobile .card-actions { gap: 4px; }
+html.is-mobile .card-actions button { width: 40px; height: 40px; font-size: 20px; background: #f1f5f7; }
+html.is-mobile .empty-addresses p { font-size: 13px; }
+
+html.is-mobile .schedule-card { padding: 12px; }
+html.is-mobile .schedule-head { flex-wrap: wrap; align-items: flex-start; }
+html.is-mobile .schedule-head > div:first-child { flex: 1 1 100%; }
+html.is-mobile .eyebrow { font-size: 11px; }
+html.is-mobile .schedule-head h2 { font-size: 18px; }
+html.is-mobile .schedule-head p { font-size: 13px; }
+html.is-mobile .schedule-actions { flex: 1 1 100%; }
+html.is-mobile .schedule-actions > strong { margin-right: auto; font-size: 13px; }
+html.is-mobile .hide-schedule-button { height: 40px; padding: 0 14px; font-size: 13px; }
+html.is-mobile .refresh-button { width: 40px; height: 40px; }
+html.is-mobile .refresh-icon { width: 20px; height: 20px; }
+html.is-mobile .status-alert { flex-wrap: wrap; }
+html.is-mobile .status-alert strong { font-size: 13px; }
+html.is-mobile .status-alert span { font-size: 12px; }
+html.is-mobile .group-name { font-size: 13px; }
+
+html.is-mobile .dtek-schedule-table { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); }
+html.is-mobile .schedule-table-head,
+html.is-mobile .schedule-table-row { display: contents; }
+html.is-mobile .schedule-table-head strong { grid-column: 1 / -1; order: 0; padding: 7px 10px; border-bottom: 1px solid #bebebe; font-size: 14px; }
+html.is-mobile .schedule-table-row > span { display: none; }
+html.is-mobile .schedule-table-head span {
+  height: 26px;
+  border-left: 0;
+  border-right: 1px solid #bebebe;
+  border-bottom: 1px solid #bebebe;
+  background: #f6f8f9;
+  font-size: 12px;
+  writing-mode: horizontal-tb;
+}
+html.is-mobile .schedule-table-head small { display: none; }
+html.is-mobile .schedule-cell { height: 36px; background-size: 15px 15px; }
+html.is-mobile .schedule-table-head span:nth-child(-n + 13) { order: 1; }
+html.is-mobile .schedule-cell:nth-child(-n + 13) { order: 2; border-bottom: 1px solid #bebebe; }
+html.is-mobile .schedule-table-head span:nth-child(n + 14) { order: 3; }
+html.is-mobile .schedule-cell:nth-child(n + 14) { order: 4; }
+html.is-mobile .schedule-table-head span:nth-child(13),
+html.is-mobile .schedule-table-head span:nth-child(25),
+html.is-mobile .schedule-cell:nth-child(13) { border-right: 0; }
+
+html.is-mobile .schedule-meta { flex-direction: column; align-items: stretch; gap: 10px; }
+html.is-mobile .schedule-legend { flex-wrap: wrap; gap: 8px 14px; font-size: 12px; }
+html.is-mobile .schedule-freshness { flex-wrap: wrap; }
+html.is-mobile .schedule-meta small { font-size: 12px; }
+html.is-mobile .freshness-badge { font-size: 12px; }
+html.is-mobile .check-now { width: 100%; height: 40px; font-size: 14px; }
+html.is-mobile .no-group,
+html.is-mobile .schedule-error { font-size: 13px; }
+html.is-mobile .schedule-error { flex-direction: column; align-items: stretch; }
+html.is-mobile .schedule-error button,
+html.is-mobile .settings-button,
+html.is-mobile .dtek-button { min-height: 40px; padding: 0 14px; font-size: 14px; }
+html.is-mobile .disabled-actions { flex-wrap: wrap; justify-content: center; }
+
+html.is-mobile .schedule-placeholder { min-height: 0; padding: 22px 14px; }
+html.is-mobile .schedule-placeholder h2 { font-size: 17px; }
+html.is-mobile .schedule-placeholder p { font-size: 13px; }
+
+html.is-mobile .bottom-actions { grid-template-columns: 1fr; }
+html.is-mobile .primary,
+html.is-mobile .secondary { height: 48px; font-size: 15px; }
+html.is-mobile .message { font-size: 13px; }
+html.is-mobile footer { font-size: 12px; }
 
 @keyframes refreshSpin { to { transform: rotate(360deg); } }
 @keyframes scheduleShimmer { to { background-position: -200% 0; } }

@@ -1,0 +1,10 @@
+The popup and settings page are built with Vue 3 + Vite (bundled/minified), so the source code is attached.
+
+Build requirements: Node.js 22.18+ or 24.12+, npm 10+, zip (Linux/macOS).
+1. npm ci
+2. npm run build:package
+Output: dist/ (identical to the submitted package) and artifacts/dtek-address-extension.zip.
+Detailed steps: SOURCE_CODE_README.md in the source archive.
+
+public/content.js and public/interceptor.js are hand-written and not minified.
+Host permissions are used only for dtek-*.com.ua to read the outage schedule for the user's saved address. No data is sent anywhere else.

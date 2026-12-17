@@ -493,6 +493,7 @@
       #dtek-address-extension-toast[data-state="error"]>span{background:#f05c5c;box-shadow:0 0 0 4px #f05c5c33}
       #dtek-address-extension-toast>div{flex:1}
       #dtek-address-extension-toast>button{border:0;background:transparent;color:#aeb8be;font:20px/1 sans-serif;cursor:pointer;padding:0 0 0 6px}
+      @media (max-width:600px){#dtek-address-extension-toast{left:12px;right:12px;bottom:calc(12px + env(safe-area-inset-bottom));max-width:none}#dtek-address-extension-toast>button{min-width:36px;min-height:36px;padding:0}}
       @keyframes dtekPulse{to{opacity:.35}}
     `
     document.documentElement.appendChild(style)

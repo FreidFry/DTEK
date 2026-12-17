@@ -79,4 +79,11 @@ section p { margin: 6px 0 0; color: #6f7c84; font-size: 13px; }
 .switch input:checked + i { background: #078ccd; }
 .switch input:checked + i::after { transform: translateX(20px); }
 .saved { margin: 12px 4px; color: #198754; font-size: 12px; font-weight: 700; }
+@media (max-width: 520px) {
+  .settings-shell { width: calc(100% - 24px); margin: 20px auto; }
+  h1 { font-size: 20px; }
+  section { padding: 16px; gap: 16px; }
+  section p { font-size: 14px; }
+  .saved { font-size: 14px; }
+}
 </style>
