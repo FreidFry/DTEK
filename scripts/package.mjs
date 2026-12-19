@@ -43,6 +43,12 @@ if (target === 'firefox') {
   const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
   // Chrome не знает этот ключ и показывает на него предупреждение.
   delete manifest.browser_specific_settings
+  // Chrome Web Store отклоняет описание длиннее 132 символов.
+  const descriptionLength = [...(manifest.description ?? '')].length
+  if (descriptionLength > 132) {
+    console.error(`description в manifest.json: ${descriptionLength} символов, Chrome допускает 132.`)
+    process.exit(1)
+  }
   writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`)
 
   zipDirectory(chromeDir, zipPath)
