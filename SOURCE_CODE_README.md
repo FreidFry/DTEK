@@ -7,13 +7,12 @@ are written in Vue 3 + TypeScript and bundled with Vite. `public/content.js`,
 ## Requirements
 
 - Node.js 22.18+ or 24.12+ (see `engines` in `package.json`), npm 10+
-- `zip` (Linux/macOS)
 
 ## Steps
 
 ```bash
 npm ci
-npm run build:package
+npm run build:firefox
 ```
 
 - `dist/` is the extension exactly as submitted.

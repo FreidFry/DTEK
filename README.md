@@ -28,16 +28,22 @@
 
 ```bash
 npm install
-npm run build
+npm run build:package
 ```
 
-Готовое распакованное расширение появится в каталоге `dist/`.
+- `dist/` — распакованное расширение для Firefox (собирается `npm run build`).
+- `dist-chrome/` — распакованное расширение для Chrome: то же, но манифест без
+  Firefox-ключа `browser_specific_settings` и без карт исходников.
+- `artifacts/dtek-address-extension.zip` / `.xpi` — пакет для Firefox (AMO).
+- `artifacts/dtek-address-extension-chrome.zip` — пакет для Chrome Web Store.
+
+Только под один браузер: `npm run build:firefox` или `npm run build:chrome`.
 
 ## Установка в Chrome
 
 1. Откройте `chrome://extensions`.
 2. Включите «Режим разработчика».
-3. Нажмите «Загрузить распакованное расширение» и выберите каталог `dist/`.
+3. Нажмите «Загрузить распакованное расширение» и выберите каталог `dist-chrome/`.
 
 ## Установка в Firefox
 
@@ -45,8 +51,8 @@ npm run build
 2. Нажмите «Загрузить временное дополнение».
 3. Выберите файл `dist/manifest.json`.
 
-Для постоянной установки в Firefox каталог `dist/` нужно упаковать в ZIP и
-подписать через Mozilla Add-ons.
+Для постоянной установки в Firefox пакет `artifacts/dtek-address-extension.zip`
+нужно подписать через Mozilla Add-ons (`npm run sign:amo`).
 
 ## Установка в Firefox для Android
 
