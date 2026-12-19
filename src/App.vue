@@ -73,6 +73,7 @@ type ScheduleGroupView = {
   name: string
   today: string[]
   tomorrow: string[]
+  now: NowSummary
 }
 
 const DEFAULTS: Settings = {
@@ -122,6 +123,7 @@ const now = ref(Date.now())
 const lastCheck = ref<'changed' | 'same' | null>(null)
 let scheduleRequestId = 0
 let clockTimer: number | undefined
+let minuteTimer: number | undefined
 
 const activeAddress = computed(() =>
   settings.value.addresses.find((item) => item.id === settings.value.activeAddressId),
@@ -283,6 +285,14 @@ const kyivFormatter = (() => {
     return new Intl.DateTimeFormat('en-US', { ...options, timeZone: 'Europe/Kiev' })
   }
 })()
+const kyivTimeFormatter = (() => {
+  const options: Intl.DateTimeFormatOptions = { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }
+  try {
+    return new Intl.DateTimeFormat('en-GB', { ...options, timeZone: 'Europe/Kyiv' })
+  } catch {
+    return new Intl.DateTimeFormat('en-GB', { ...options, timeZone: 'Europe/Kiev' })
+  }
+})()
 const WEEKDAYS: Record<string, number> = { Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6, Sun: 7 }
 
 function kyivDay(ms: number) {
@@ -298,6 +308,14 @@ function kyivDay(ms: number) {
     weekday: WEEKDAYS[parts.weekday ?? ''] ?? 1,
   }
 }
+
+// Current Kyiv time for the "now" marker; follows the 30-second clock tick.
+const kyivNow = computed(() => {
+  const parts = Object.fromEntries(kyivTimeFormatter.formatToParts(now.value).map((part) => [part.type, part.value]))
+  const hour = Number(parts.hour) % 24
+  const minute = Number(parts.minute)
+  return { hour, minute, label: `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}` }
+})
 
 function kyivDayWithOffset(ms: number, offset: number) {
   const base = kyivDay(ms)
@@ -342,7 +360,7 @@ const scheduleGroups = computed<ScheduleGroupView[]>(() => {
     name: entry.groupNames?.[group] || group,
     today: daySlots(entry, group, today),
     tomorrow: daySlots(entry, group, tomorrow),
-  }))
+  })).map((view) => ({ ...view, now: nowSummary(view.today, view.tomorrow) }))
 })
 
 // Data counts as current only if DTEK confirmed it less than 15 minutes ago.
@@ -540,6 +558,112 @@ function slotTitle(status: string) {
   return labels[status] || labels.unknown
 }
 
+// ---- "Now" summary ---------------------------------------------------------
+
+type PowerState = 'on' | 'off' | 'maybe' | 'unknown'
+
+// Each hourly status split into its two half-hours.
+const HALVES: Record<string, [PowerState, PowerState]> = {
+  yes: ['on', 'on'],
+  no: ['off', 'off'],
+  maybe: ['maybe', 'maybe'],
+  first: ['off', 'on'],
+  second: ['on', 'off'],
+  mfirst: ['maybe', 'on'],
+  msecond: ['on', 'maybe'],
+}
+
+const STATE_TITLES: Record<PowerState, string> = {
+  on: 'Свет есть',
+  off: 'Света нет',
+  maybe: 'Возможно отключение',
+  unknown: 'Нет данных',
+}
+
+function changeTitle(from: PowerState, to: PowerState) {
+  if (to === 'on') return 'Включение'
+  if (to === 'off') return 'Отключение'
+  if (to === 'maybe') return from === 'off' ? 'Возможно включение' : 'Возможное отключение'
+  return 'Дальше нет данных'
+}
+
+function formatDuration(minutes: number) {
+  if (minutes < 1) return 'меньше минуты'
+  const hours = Math.floor(minutes / 60)
+  const rest = minutes % 60
+  if (!hours) return `${rest} мин`
+  return rest ? `${hours} ч ${rest} мин` : `${hours} ч`
+}
+
+function halfLabel(index: number) {
+  const minutes = (index % 48) * 30
+  return `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${minutes % 60 ? '30' : '00'}`
+}
+
+type NowSummary = {
+  state: PowerState
+  title: string
+  // Share of the current period already elapsed, 0–100.
+  progress: number
+  change: { title: string; at: string; tomorrow: boolean; inText: string } | null
+  // Period ends beyond the known schedule (end of tomorrow).
+  untilText: string
+  showProgress: boolean
+}
+
+function nowSummary(today: string[], tomorrow: string[]): NowSummary {
+  const timeline = [...today, ...tomorrow].flatMap(
+    (status) => HALVES[status] ?? (['unknown', 'unknown'] as const),
+  )
+  const minuteOfDay = kyivNow.value.hour * 60 + kyivNow.value.minute
+  const current = Math.floor(minuteOfDay / 30)
+  const state = timeline[current] ?? 'unknown'
+
+  let start = current
+  while (start > 0 && timeline[start - 1] === state) start -= 1
+  let end = current + 1
+  while (end < timeline.length && timeline[end] === state) end += 1
+
+  const periodMinutes = (end - start) * 30
+  const progress = Math.min(100, Math.max(0, ((minuteOfDay - start * 30) / periodMinutes) * 100))
+  const left = end * 30 - minuteOfDay
+
+  if (end >= timeline.length) {
+    return {
+      state,
+      title: STATE_TITLES[state],
+      progress,
+      change: null,
+      untilText: state === 'unknown' ? '' : 'Без изменений до конца завтрашнего дня',
+      showProgress: false,
+    }
+  }
+  return {
+    state,
+    title: STATE_TITLES[state],
+    progress,
+    change: {
+      title: changeTitle(state, timeline[end]!),
+      at: halfLabel(end),
+      tomorrow: end >= 48,
+      inText: formatDuration(left),
+    },
+    untilText: '',
+    showProgress: state !== 'unknown',
+  }
+}
+
+// How much an hour column is raised, 1 (at "now") … 0 (2.5 h away or more).
+// index counts from today's midnight (tomorrow's hours are 24–47), and the
+// distance is measured from the exact current time, so the raised area moves
+// smoothly through the day and across midnight instead of jumping.
+const LIFT_RANGE_HOURS = 2.5
+function cellLift(index: number) {
+  const nowHours = kyivNow.value.hour + kyivNow.value.minute / 60
+  const distance = Math.abs(index + 0.5 - nowHours)
+  return Math.max(0, 1 - distance / LIFT_RANGE_HOURS).toFixed(3)
+}
+
 function hourStart(index: number) {
   return String(index).padStart(2, '0')
 }
@@ -620,6 +744,16 @@ function onStorageChanged(changes: Record<string, chrome.storage.StorageChange>,
 }
 
 // While the popup stays open, re-check once the data becomes outdated.
+// Moves the displayed time exactly when the minute changes (plus a small step
+// so the timer never fires a few ms early and shows the old minute).
+function scheduleMinuteTick() {
+  const delay = 60_000 - (Date.now() % 60_000) + 200
+  minuteTimer = window.setTimeout(() => {
+    now.value = Date.now()
+    scheduleMinuteTick()
+  }, delay)
+}
+
 function tick() {
   now.value = Date.now()
   const address = activeAddress.value
@@ -637,6 +771,7 @@ function tick() {
 onMounted(async () => {
   chrome.storage.onChanged.addListener(onStorageChanged)
   clockTimer = window.setInterval(tick, 30 * 1000)
+  scheduleMinuteTick()
   void checkHostAccess()
   try {
     await loadSettings()
@@ -649,6 +784,7 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   chrome.storage.onChanged.removeListener(onStorageChanged)
   window.clearInterval(clockTimer)
+  window.clearTimeout(minuteTimer)
 })
 </script>
 
@@ -761,37 +897,54 @@ onBeforeUnmount(() => {
         <div v-for="group in scheduleGroups" :key="group.key" class="schedule-group">
           <div v-if="scheduleGroups.length > 1" class="group-name">{{ group.name }}</div>
 
-          <div class="dtek-schedule-table">
-            <div class="schedule-table-head">
-              <strong>Сегодня</strong>
-              <span v-for="index in 24" :key="index">{{ hourStart(index - 1) }}<small>–{{ hourStart(index) }}</small></span>
+          <div class="now-panel" :class="`now-${group.now.state}`">
+            <div class="now-clock">
+              <strong>{{ kyivNow.label }}</strong>
             </div>
-            <div class="schedule-table-row">
-              <span></span>
-              <i
-                v-for="(status, index) in group.today"
-                :key="index"
-                class="schedule-cell"
-                :class="slotClass(status)"
-                :title="hourLabel(index) + ' · ' + slotTitle(status)"
-              ></i>
+            <div class="now-body">
+              <div class="now-line">
+                <strong class="now-state"><i aria-hidden="true"></i>{{ group.now.title }}</strong>
+                <span v-if="group.now.change" class="now-change">
+                  {{ group.now.change.title }}
+                  <template v-if="group.now.change.tomorrow">завтра </template>в <b>{{ group.now.change.at }}</b>
+                  · через ≈ <b>{{ group.now.change.inText }}</b>
+                </span>
+                <span v-else-if="group.now.untilText" class="now-change">{{ group.now.untilText }}</span>
+              </div>
+              <div v-if="group.now.showProgress" class="now-progress" aria-hidden="true"><i :style="{ width: `${group.now.progress}%` }"></i></div>
             </div>
           </div>
 
-          <div class="dtek-schedule-table tomorrow-table">
-            <div class="schedule-table-head">
-              <strong>Завтра</strong>
-              <span v-for="index in 24" :key="index">{{ hourStart(index - 1) }}<small>–{{ hourStart(index) }}</small></span>
-            </div>
-            <div class="schedule-table-row">
-              <span></span>
-              <i
-                v-for="(status, index) in group.tomorrow"
+          <div
+            v-for="day in [
+              { key: 'today', title: 'Сегодня', slots: group.today, offset: 0 },
+              { key: 'tomorrow', title: 'Завтра', slots: group.tomorrow, offset: 24 },
+            ]"
+            :key="day.key"
+            class="hour-table"
+            :class="`hour-table-${day.key}`"
+          >
+            <strong class="hour-table-title">{{ day.title }}</strong>
+            <div class="hour-cols">
+              <div
+                v-for="(status, index) in day.slots"
                 :key="index"
-                class="schedule-cell"
-                :class="slotClass(status)"
-                :title="hourLabel(index) + ' · ' + slotTitle(status)"
-              ></i>
+                class="hour-col"
+                :class="{ 'is-now': day.offset === 0 && index === kyivNow.hour }"
+                :style="{ '--lift': cellLift(day.offset + index) }"
+              >
+                <span class="hour-label">{{ hourStart(index) }}<small>–{{ hourStart(index + 1) }}</small></span>
+                <i
+                  class="schedule-cell"
+                  :class="slotClass(status)"
+                  :title="hourLabel(index) + ' · ' + slotTitle(status)"
+                ><b
+                    v-if="day.offset === 0 && index === kyivNow.hour"
+                    class="now-marker"
+                    :style="{ left: `${(kyivNow.minute / 60) * 100}%` }"
+                    :title="`Сейчас ≈ ${kyivNow.label} (Киев)`"
+                  ></b></i>
+              </div>
             </div>
           </div>
         </div>
@@ -1193,61 +1346,152 @@ button { cursor: pointer; }
   font-weight: 750;
 }
 
-.dtek-schedule-table {
-  overflow: hidden;
-  border: 1px solid #bebebe;
+/* Hour tables. Every hour is a column of two boxes — the time label on top of
+   the status bar — standing on a common baseline. The closer a column is to
+   "now" (--lift from cellLift), the taller it grows: the bar by up to
+   --bar-grow, the label slightly. Today and tomorrow share the style; tomorrow
+   is just lower, so the popup stays within 600px. */
+.hour-table {
+  --label-base: 38px;
+  --label-grow: 4px;
+  --bar-base: 34px;
+  --bar-grow: 16px;
+  display: grid;
+  grid-template-columns: 76px minmax(0, 1fr);
+  padding: 4px 4px 4px 0;
+  border: 1px solid #d5dce0;
   border-radius: 9px;
   background: #fff;
 }
-
-.tomorrow-table { margin-top: 8px; }
-
-.schedule-table-head,
-.schedule-table-row {
-  display: grid;
-  grid-template-columns: 88px repeat(24, minmax(0, 1fr));
+.hour-table-tomorrow {
+  --label-base: 32px;
+  --bar-base: 28px;
+  margin-top: 6px;
 }
-
-.schedule-table-head {
-  height: 58px;
-  border-bottom: 1px solid #bebebe;
-}
-
-.schedule-table-head strong {
+.hour-table-title {
   display: flex;
-  align-items: center;
-  padding: 8px 10px;
+  align-items: flex-end;
+  padding: 0 10px 10px;
   color: #14213d;
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1.2;
 }
-
-.schedule-table-head span {
+.hour-cols {
+  display: grid;
+  grid-template-columns: repeat(24, minmax(0, 1fr));
+  align-items: end;
+  column-gap: 2px;
+}
+.hour-col {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.hour-label,
+.schedule-cell {
+  border: 1px solid color-mix(in srgb, #078ccd calc(var(--lift, 0) * 60%), #c9cfd3);
+  border-radius: 4px;
+  transition: height .8s ease, border-color .8s ease, background-color .8s ease;
+}
+.hour-label {
   display: flex;
   align-items: center;
   justify-content: center;
-  border-left: 1px solid #bebebe;
+  height: calc(var(--label-base) + var(--lift, 0) * var(--label-grow));
+  background: #f6f8f9;
   color: #14213d;
-  font-size: 10px;
+  font-size: calc(10px + var(--lift, 0) * 2px);
   font-weight: 700;
   line-height: 1;
   writing-mode: vertical-rl;
 }
-
-.schedule-table-row { height: 40px; }
-.schedule-table-row > span { border-right: 1px solid #bebebe; }
-
+.hour-label small { font: inherit; }
+.is-now .hour-label { background: #e3f2fa; color: #078ccd; }
 .schedule-cell {
   position: relative;
+  display: block;
+  height: calc(var(--bar-base) + var(--lift, 0) * var(--bar-grow));
   min-width: 0;
   overflow: hidden;
-  border-right: 1px solid #bebebe;
   background-position: center;
   background-repeat: no-repeat;
   background-size: 16px 16px;
 }
 
-.schedule-cell:last-child { border-right: 0; }
+.now-marker {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 1;
+  width: 2px;
+  margin-left: -1px;
+  border-radius: 1px;
+  background: #078ccd;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, .7);
+  transition: left .8s ease;
+  pointer-events: none;
+}
+
+/* "Now" panel above the table: state, next change and time left. */
+.now-panel {
+  --now-accent: #7a8790;
+  --now-soft: #f5f7f8;
+  --now-line: #e2e7e9;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 6px;
+  padding: 7px 12px;
+  border: 1px solid var(--now-line);
+  border-radius: 9px;
+  background: var(--now-soft);
+}
+.now-on { --now-accent: #23834a; --now-soft: #eef9f1; --now-line: #cdebd6; }
+.now-off { --now-accent: #33414a; --now-soft: #eef0f2; --now-line: #d3d8dc; }
+.now-maybe { --now-accent: #a07400; --now-soft: #fff8df; --now-line: #f1e0a3; }
+.now-clock {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding-right: 12px;
+  border-right: 1px solid var(--now-line);
+  line-height: 1;
+}
+.now-clock strong {
+  color: #14213d;
+  font-size: 21px;
+  font-weight: 750;
+  letter-spacing: -.01em;
+  font-variant-numeric: tabular-nums;
+}
+.now-body { flex: 1; min-width: 0; }
+.now-line {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+.now-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--now-accent);
+  font-size: 14px;
+  font-weight: 750;
+  white-space: nowrap;
+}
+.now-state i { width: 9px; height: 9px; border-radius: 50%; background: var(--now-accent); }
+.now-change { color: #2b3940; font-size: 13px; line-height: 1.3; text-align: right; }
+.now-change b { color: #14213d; font-weight: 750; font-variant-numeric: tabular-nums; }
+.now-progress {
+  height: 4px;
+  margin-top: 6px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--now-accent) 16%, transparent);
+}
+.now-progress i { display: block; height: 100%; border-radius: 2px; background: var(--now-accent); transition: width .4s ease; }
 .slot-yes { background-color: #fff; background-image: none; }
 .slot-no { background-color: #d3d4d5; background-image: url('/icons/elec-off.svg'); }
 .slot-maybe { background-color: #e1e3e4; background-image: url('/icons/elec-maybe.svg'); }
@@ -1446,8 +1690,6 @@ footer {
   font-weight: 750;
 }
 
-.schedule-table-head small { font: inherit; }
-
 /* Phone layout: the popup opens as a full-screen page (Firefox for Android),
    so drop the fixed 800×600 panel, let the page scroll, stack the blocks,
    enlarge text and touch targets, and split the 24-hour table into two rows
@@ -1508,29 +1750,25 @@ html.is-mobile .status-alert strong { font-size: 13px; }
 html.is-mobile .status-alert span { font-size: 12px; }
 html.is-mobile .group-name { font-size: 13px; }
 
-html.is-mobile .dtek-schedule-table { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); }
-html.is-mobile .schedule-table-head,
-html.is-mobile .schedule-table-row { display: contents; }
-html.is-mobile .schedule-table-head strong { grid-column: 1 / -1; order: 0; padding: 7px 10px; border-bottom: 1px solid #bebebe; font-size: 14px; }
-html.is-mobile .schedule-table-row > span { display: none; }
-html.is-mobile .schedule-table-head span {
-  height: 26px;
-  border-left: 0;
-  border-right: 1px solid #bebebe;
-  border-bottom: 1px solid #bebebe;
-  background: #f6f8f9;
-  font-size: 12px;
-  writing-mode: horizontal-tb;
+html.is-mobile .hour-table {
+  --label-base: 24px;
+  --label-grow: 2px;
+  --bar-base: 32px;
+  --bar-grow: 14px;
+  grid-template-columns: minmax(0, 1fr);
+  padding: 0 4px 4px;
 }
-html.is-mobile .schedule-table-head small { display: none; }
-html.is-mobile .schedule-cell { height: 36px; background-size: 15px 15px; }
-html.is-mobile .schedule-table-head span:nth-child(-n + 13) { order: 1; }
-html.is-mobile .schedule-cell:nth-child(-n + 13) { order: 2; border-bottom: 1px solid #bebebe; }
-html.is-mobile .schedule-table-head span:nth-child(n + 14) { order: 3; }
-html.is-mobile .schedule-cell:nth-child(n + 14) { order: 4; }
-html.is-mobile .schedule-table-head span:nth-child(13),
-html.is-mobile .schedule-table-head span:nth-child(25),
-html.is-mobile .schedule-cell:nth-child(13) { border-right: 0; }
+html.is-mobile .hour-table-tomorrow { --label-base: 22px; --bar-base: 28px; }
+html.is-mobile .hour-table-title { padding: 7px 6px; font-size: 14px; }
+html.is-mobile .hour-cols { grid-template-columns: repeat(12, minmax(0, 1fr)); row-gap: 6px; }
+html.is-mobile .hour-label { font-size: calc(12px + var(--lift, 0) * 2px); writing-mode: horizontal-tb; }
+html.is-mobile .hour-label small { display: none; }
+html.is-mobile .now-panel { padding: 8px 10px; }
+html.is-mobile .now-clock strong { font-size: 24px; }
+html.is-mobile .now-line { flex-direction: column; align-items: flex-start; gap: 3px; }
+html.is-mobile .now-state { font-size: 16px; }
+html.is-mobile .now-change { font-size: 14px; text-align: left; }
+html.is-mobile .schedule-cell { background-size: 15px 15px; }
 
 html.is-mobile .schedule-meta { flex-direction: column; align-items: stretch; gap: 10px; }
 html.is-mobile .schedule-legend { flex-wrap: wrap; gap: 8px 14px; font-size: 12px; }
