@@ -170,6 +170,7 @@
       statusTo: record.end_date || '',
       updatedAt: fact.update || preset.updateFact || answer?.updateTimestamp || '',
       checkedAt,
+      factUpdate: fact.update || '',
     }
   }
 
@@ -189,7 +190,13 @@
     const settings = await storageGet(DEFAULTS)
     const city = FIELD_ORDER.includes('city') ? normalize(fields.city) : null
     const street = normalize(fields.street)
-    const pageSchedule = schedule?.preset || schedule?.fact ? schedule : readPageSchedule()
+    // DTEK adds fact and preset to the answer when the page's copy is outdated.
+    const pageSchedule =
+      answer.fact && answer.preset
+        ? { fact: answer.fact, preset: answer.preset }
+        : schedule?.preset || schedule?.fact
+          ? schedule
+          : readPageSchedule()
     const entries = []
     for (const address of settings.addresses) {
       if (!validSavedAddress(address) || !isLocalAddress(address) || refreshedThisLoad.has(address.id)) continue

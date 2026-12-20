@@ -1,5 +1,17 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import {
+  ProtectionError,
+  readBlockedAt,
+  readManualCheckAt,
+  requestAddress,
+  writeManualCheckAt,
+  type AddressAjaxResponse,
+  type AddressScheduleRecord,
+  type HourStatuses,
+  type RawFact,
+  type RawPreset,
+} from './dtek'
 import { DEFAULT_REGION, regionByKey, shutdownsPatterns, type Region } from './regions'
 
 type Address = {
@@ -22,34 +34,6 @@ type Settings = {
   pendingCapture?: { targetId: string | null; startedAt: number } | null
 }
 
-type HourStatuses = Record<string, string>
-
-type RawPreset = {
-  days?: Record<string, string>
-  sch_names?: Record<string, string>
-  data?: Record<string, Record<string, HourStatuses>>
-  updateFact?: string
-}
-
-type RawFact = {
-  data?: Record<string, Record<string, HourStatuses>>
-  today?: number | string
-  update?: string
-}
-
-type AddressScheduleRecord = {
-  sub_type?: string
-  start_date?: string
-  end_date?: string
-  sub_type_reason?: string[]
-}
-
-type AddressAjaxResponse = {
-  result?: boolean
-  data?: Record<string, AddressScheduleRecord>
-  updateTimestamp?: string
-}
-
 // Raw per-address data. "Today"/"tomorrow" are derived at display time.
 type ScheduleEntry = {
   format: 2
@@ -66,6 +50,8 @@ type ScheduleEntry = {
   statusTo: string
   updatedAt: string
   checkedAt: number
+  // Version of the stored schedule; missing in entries saved before 1.6.
+  factUpdate?: string
 }
 
 type ScheduleGroupView = {
@@ -84,6 +70,10 @@ const DEFAULTS: Settings = {
 }
 const regionOf = (address: Address | undefined) => regionByKey(address?.region)
 const MIN_REQUEST_INTERVAL = 15 * 60 * 1000
+// Pause between manual checks of one address.
+const MANUAL_INTERVAL = 60 * 1000
+// No automatic requests for this long after the site's protection stepped in.
+const BLOCK_PAUSE = 15 * 60 * 1000
 const settings = ref<Settings>({ ...DEFAULTS })
 const busy = ref(false)
 const message = ref('')
@@ -93,7 +83,8 @@ const scheduleError = ref('')
 // Firefox treats MV3 host_permissions as optional: on Android the user may never
 // have seen an install prompt for them, and without them the popup's own DTEK
 // requests fail with a CORS error.
-const hostOrigins = chrome.runtime.getManifest().host_permissions ?? []
+const manifest = chrome.runtime.getManifest()
+const hostOrigins = manifest.host_permissions ?? []
 const hostAccess = ref(true)
 
 async function checkHostAccess() {
@@ -244,32 +235,6 @@ async function openDtek(refreshSchedule = true) {
   window.close()
 }
 
-function parsePageData<T>(html: string, property: 'preset' | 'fact'): T {
-  const marker = new RegExp(`DisconSchedule\\.${property}\\s*=\\s*`)
-  const match = marker.exec(html)
-  if (!match) throw new Error('DTEK не вернул данные графика')
-  const valueStart = match.index + match[0].length
-  let depth = 0
-  let inString = false
-  let escaped = false
-  for (let index = valueStart; index < html.length; index += 1) {
-    const character = html[index]
-    if (inString) {
-      if (escaped) escaped = false
-      else if (character === '\\') escaped = true
-      else if (character === '"') inString = false
-      continue
-    }
-    if (character === '"') inString = true
-    else if (character === '{') depth += 1
-    else if (character === '}') {
-      depth -= 1
-      if (depth === 0) return JSON.parse(html.slice(valueStart, index + 1)) as T
-    }
-  }
-  throw new Error('DTEK вернул повреждённые данные графика')
-}
-
 // ---- Kyiv calendar helpers -------------------------------------------------
 
 const kyivFormatter = (() => {
@@ -373,10 +338,19 @@ const freshness = computed<'checking' | 'fresh' | 'stale' | null>(() => {
   return now.value - entry.checkedAt < MIN_REQUEST_INTERVAL ? 'fresh' : 'stale'
 })
 
+// Chrome's storage returns objects with reordered keys, so compare them sorted.
+function stableJson(value: unknown) {
+  return JSON.stringify(value, (_key, item: unknown) =>
+    item && typeof item === 'object' && !Array.isArray(item)
+      ? Object.fromEntries(Object.entries(item).sort(([left], [right]) => (left < right ? -1 : 1)))
+      : item,
+  )
+}
+
 function sameScheduleData(left: ScheduleEntry | null, right: ScheduleEntry) {
   if (!left) return false
-  const strip = (entry: ScheduleEntry) => ({ ...entry, checkedAt: 0, source: '' })
-  return JSON.stringify(strip(left)) === JSON.stringify(strip(right))
+  const strip = (entry: ScheduleEntry) => ({ ...entry, checkedAt: 0, source: '', factUpdate: '' })
+  return stableJson(strip(left)) === stableJson(strip(right))
 }
 
 const checkedAgo = computed(() => {
@@ -427,6 +401,7 @@ function buildEntry(
     statusTo: record.end_date || '',
     updatedAt: fact.update || preset.updateFact || answer.updateTimestamp || '',
     checkedAt: Date.now(),
+    factUpdate: fact.update || '',
   }
 }
 
@@ -453,40 +428,37 @@ async function removeScheduleEntry(addressId: string) {
   await apiCall<void>((done) => chrome.storage.local.set({ scheduleCache }, done))
 }
 
-async function fetchPageDirect(region: Region) {
-  const pageResponse = await fetch(`${region.origin}/ua/shutdowns`, {
-    credentials: 'include',
-    cache: 'no-store',
-  })
-  const html = await pageResponse.text()
-  const documentCopy = new DOMParser().parseFromString(html, 'text/html')
-  const csrfParam = documentCopy.querySelector('meta[name="csrf-param"]')?.getAttribute('content')
-  const csrfToken = documentCopy.querySelector('meta[name="csrf-token"]')?.getAttribute('content')
-  if (!pageResponse.ok || !csrfParam || !csrfToken) {
-    throw new Error('DTEK временно не разрешил загрузить график')
+async function requestEntry(address: Address, region: Region, cached: ScheduleEntry | null) {
+  // A rewritten address keeps its id, but may now be in another region.
+  const known = cached && cached.checkedAt > address.updatedAt ? cached : null
+  const fetchRecord = async (version: string) => {
+    const { answer, schedule: fresh } = await requestAddress(region, address, version)
+    const record = findHouseRecord(answer.data ?? {}, address.house)
+    if (!answer.result || !record) throw new Error('Дом не найден в актуальных данных DTEK')
+    return { answer, fresh, record }
   }
-  return { html, csrfParam, csrfToken }
-}
 
-async function fetchAddressDirect(address: Address, csrfParam: string, csrfToken: string) {
-  const region = regionOf(address)
-  const fieldNames = { city: 'city', street: 'street', house: 'house_num' }
-  const body = new URLSearchParams()
-  body.set('method', 'getHomeNum')
-  region.fields.forEach((kind, index) => {
-    body.set(`data[${index}][name]`, fieldNames[kind])
-    body.set(`data[${index}][value]`, address[kind])
-  })
-  body.set(csrfParam, csrfToken)
-
-  const ajaxResponse = await fetch(`${region.origin}/ua/ajax`, {
-    method: 'POST',
-    credentials: 'include',
-    headers: { 'X-Requested-With': 'XMLHttpRequest' },
-    body,
-  })
-  if (!ajaxResponse.ok) throw new Error('DTEK не ответил на запрос адреса')
-  return (await ajaxResponse.json()) as AddressAjaxResponse
+  let result = await fetchRecord(known?.factUpdate ?? '')
+  if (!result.fresh && known) {
+    const groups = result.record.sub_type_reason ?? []
+    if (groups.every((group) => known.groups.includes(group))) {
+      // Same schedule version: only the house status may have changed.
+      return {
+        // Plain copy: Firefox cannot store Vue proxies (see save()).
+        ...(JSON.parse(JSON.stringify(known)) as ScheduleEntry),
+        source: 'direct',
+        groups,
+        status: result.record.sub_type || '',
+        statusFrom: result.record.start_date || '',
+        statusTo: result.record.end_date || '',
+        checkedAt: Date.now(),
+      } satisfies ScheduleEntry
+    }
+    // The house moved to a group we have no schedule for.
+    result = await fetchRecord('')
+  }
+  if (!result.fresh) throw new Error('DTEK не вернул данные графика')
+  return buildEntry(address, result.record, result.answer, result.fresh.preset, result.fresh.fact)
 }
 
 // force = manual check: request immediately. Otherwise the cached entry is
@@ -515,18 +487,21 @@ async function loadSchedule(address = activeAddress.value, force = false) {
     return
   }
 
+  const region = regionOf(address)
+  if (!force) {
+    // Data received after the block (from the DTEK page) lifts the pause.
+    const blockedAt = await readBlockedAt(region)
+    if (requestId !== scheduleRequestId) return
+    if (blockedAt > (schedule.value?.checkedAt ?? 0) && Date.now() - blockedAt < BLOCK_PAUSE) {
+      scheduleLoading.value = false
+      scheduleError.value = new ProtectionError().message
+      return
+    }
+  }
+
   scheduleLoading.value = true
   try {
-    const page = await fetchPageDirect(regionOf(address))
-    const preset = parsePageData<RawPreset>(page.html, 'preset')
-    const fact = parsePageData<RawFact>(page.html, 'fact')
-    // The house status (current outage, its reason and period) can change
-    // without a new schedule version, so it is requested every time.
-    const answer = await fetchAddressDirect(address, page.csrfParam, page.csrfToken)
-    const record = findHouseRecord(answer.data ?? {}, address.house)
-    if (!answer.result || !record) throw new Error('Дом не найден в актуальных данных DTEK')
-
-    const entry = buildEntry(address, record, answer, preset, fact)
+    const entry = await requestEntry(address, region, schedule.value)
     await writeScheduleEntry(entry)
     if (requestId !== scheduleRequestId) return
     lastCheck.value = sameScheduleData(schedule.value, entry) ? 'same' : 'changed'
@@ -538,6 +513,20 @@ async function loadSchedule(address = activeAddress.value, force = false) {
   } finally {
     if (requestId === scheduleRequestId) scheduleLoading.value = false
   }
+}
+
+// "Check now" buttons: at most one request a minute per address.
+async function checkNow() {
+  const address = activeAddress.value
+  if (!address || scheduleLoading.value) return
+  const wait = (await readManualCheckAt(address.id)) + MANUAL_INTERVAL - Date.now()
+  if (wait > 0) {
+    message.value = `Проверяли только что. Повторить можно через ${Math.ceil(wait / 1000)} с`
+    return
+  }
+  message.value = ''
+  await writeManualCheckAt(address.id)
+  await loadSchedule(address, true)
 }
 
 function slotClass(status: string) {
@@ -872,7 +861,7 @@ onBeforeUnmount(() => {
             :disabled="scheduleLoading"
             title="Проверить сейчас"
             aria-label="Проверить сейчас"
-            @click="loadSchedule(activeAddress, true)"
+            @click="checkNow"
           >
             <svg class="refresh-icon" viewBox="0 0 24 24" aria-hidden="true">
               <path d="M20 12a8 8 0 1 1-2.34-5.66" />
@@ -966,7 +955,7 @@ onBeforeUnmount(() => {
             <small>
               <template v-if="schedule.updatedAt">Обновлено DTEK: {{ schedule.updatedAt }} · </template>Проверено {{ checkedAgo }}<template v-if="freshness === 'fresh' && lastCheck === 'same'"> · без изменений</template><template v-else-if="freshness === 'fresh' && lastCheck === 'changed'"> · данные обновлены</template>
             </small>
-            <button class="check-now" :disabled="scheduleLoading" @click="loadSchedule(activeAddress, true)">
+            <button class="check-now" :disabled="scheduleLoading" @click="checkNow">
               {{ scheduleLoading ? 'Проверяю…' : 'Проверить сейчас' }}
             </button>
           </div>
@@ -974,7 +963,7 @@ onBeforeUnmount(() => {
       </template>
 
       <div v-if="scheduleError" class="schedule-error">
-        <span v-if="schedule"><strong>Данные устарели.</strong> Получить актуальный график не удалось. Показаны последние сохранённые данные.</span>
+        <span v-if="schedule"><strong>Данные устарели.</strong> Получить актуальный график не удалось: {{ scheduleError }}. Показаны последние сохранённые данные.</span>
         <span v-else>Получить график не удалось: {{ scheduleError }}</span>
         <button @click="openDtek()">Открыть DTEK и обновить</button>
       </div>
@@ -1005,7 +994,7 @@ onBeforeUnmount(() => {
     </div>
 
     <p v-if="message" class="message" role="status">{{ message }}</p>
-    <footer>Адрес выбирается из подсказок DTEK строго в порядке: город → улица → дом.</footer>
+    <footer>Адрес выбирается из подсказок DTEK строго в порядке: город → улица → дом.<br />Версия {{ manifest.version }}</footer>
   </main>
 </template>
 <style>

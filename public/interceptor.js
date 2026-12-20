@@ -52,7 +52,8 @@
 
   function readSchedule() {
     try {
-      const schedule = window.DisconSchedule
+      // A top-level const/let of the site, so it is not a property of window.
+      const schedule = typeof DisconSchedule === 'undefined' ? null : DisconSchedule
       if (!schedule) return null
       return JSON.parse(JSON.stringify({ preset: schedule.preset ?? null, fact: schedule.fact ?? null }))
     } catch {
